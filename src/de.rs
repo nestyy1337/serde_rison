@@ -3,6 +3,8 @@ use serde::de::{
     DeserializeSeed, EnumAccess, Expected, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
 };
 
+use serde::forward_to_deserialize_any;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -29,6 +31,50 @@ pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T> {
     let t = T::deserialize(&mut deserializer).map_err(|e| e.fix_offset(deserializer.index))?;
     deserializer.end()?;
     Ok(t)
+}
+
+/// Deserializes O-RISON, an object without its outer parentheses.
+///
+/// ```
+/// use std::collections::BTreeMap;
+///
+/// let map: BTreeMap<String, u32> = serde_rison::from_str_object("start:10,count:5").unwrap();
+/// assert_eq!(map["start"], 10);
+/// ```
+pub fn from_str_object<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T> {
+    from_str_bare(input, Container::Object)
+}
+
+/// Deserializes A-RISON, an array without its outer `!(` and `)`.
+///
+/// ```
+/// let items: Vec<&str> = serde_rison::from_str_array("item1,item2").unwrap();
+/// assert_eq!(items, ["item1", "item2"]);
+/// ```
+pub fn from_str_array<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T> {
+    from_str_bare(input, Container::Array)
+}
+
+fn from_str_bare<'de, T: Deserialize<'de>>(input: &'de str, container: Container) -> Result<T> {
+    let mut deserializer = Deserializer::new(input);
+    // The missing brackets still count as a level, so the nesting limit is the
+    // same as for `from_str`.
+    deserializer.descend()?;
+
+    let bare = BareDeserializer {
+        de: &mut deserializer,
+        container,
+    };
+    let t = T::deserialize(bare).map_err(|e| e.fix_offset(deserializer.index))?;
+
+    // A target that never reads its input skips the checks in `BareDeserializer`.
+    deserializer.end()?;
+    Ok(t)
+}
+
+/// Error for an object that does not have exactly one key, read as an enum.
+fn not_single_key(_: &Value) -> Error {
+    serde::de::Error::invalid_value(Unexpected::Map, &"map with a single key")
 }
 
 /// Maximum nesting of objects, arrays and enum wrappers. Deeper input is
@@ -197,6 +243,7 @@ impl<'de> Deserializer<'de> {
         let value = visitor.visit_map(RisonMapAccess {
             de: self,
             first: true,
+            end: Some(')'),
         })?;
 
         // A visitor may stop early, as serde does when it reads an enum from a map.
@@ -224,6 +271,7 @@ impl<'de> Deserializer<'de> {
         let value = visitor.visit_seq(RisonSeqAccess {
             de: self,
             first: true,
+            end: Some(')'),
         })?;
 
         // Fixed-length targets such as tuples stop reading once they are full.
@@ -632,9 +680,6 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
         match self.peek() {
             Some('(') => {
                 let start = self.index;
-                let not_single_key = |_: &Value| {
-                    serde::de::Error::invalid_value(Unexpected::Map, &"map with a single key")
-                };
                 if self.input[start..].starts_with("()") {
                     return Err(self.data_error(start, not_single_key));
                 }
@@ -677,9 +722,166 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Container {
+    Object,
+    Array,
+}
+
+/// Reads the outermost object or array of O-RISON or A-RISON, which has no
+/// brackets and ends where the input ends.
+struct BareDeserializer<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+    container: Container,
+}
+
+impl BareDeserializer<'_, '_> {
+    /// Same as [`Deserializer::data_error`], for the whole input.
+    fn data_error(self, describe: impl FnOnce(&Value) -> Error) -> Error {
+        self.de.index = 0;
+
+        match Value::deserialize(self) {
+            Ok(value) => describe(&value).fix_offset(0),
+            Err(err) => err,
+        }
+    }
+
+    fn invalid_type(self, expected: &dyn Expected) -> Error {
+        self.data_error(|value| serde::de::Error::invalid_type(value.unexpected(), expected))
+    }
+}
+
+impl<'de> serde::de::Deserializer<'de> for BareDeserializer<'_, 'de> {
+    type Error = Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        let value = match self.container {
+            Container::Object => visitor.visit_map(RisonMapAccess {
+                de: &mut *self.de,
+                first: true,
+                end: None,
+            }),
+            Container::Array => visitor.visit_seq(RisonSeqAccess {
+                de: &mut *self.de,
+                first: true,
+                end: None,
+            }),
+        }?;
+
+        // The target may have stopped early, as in `parse_object` and
+        // `parse_array`. `from_str_bare` would notice too late: the target
+        // could already have failed to convert the entries it did read.
+        if self.de.end().is_err() {
+            return Err(self.data_error(|value| {
+                let (len, expected) = match value {
+                    Value::Array(array) => (array.len(), "fewer elements in array"),
+                    _ => (
+                        value.as_object().map_or(0, BTreeMap::len),
+                        "fewer elements in map",
+                    ),
+                };
+                serde::de::Error::invalid_length(len, &expected)
+            }));
+        }
+        Ok(value)
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V>(self, _name: &'static str, visitor: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        match self.container {
+            Container::Object => {
+                if self.de.input.is_empty() {
+                    return Err(self.data_error(not_single_key));
+                }
+
+                let value = visitor.visit_enum(RisonEnumAccess {
+                    de: &mut *self.de,
+                    wrapped: true,
+                })?;
+
+                if self.de.end().is_err() {
+                    return Err(self.data_error(not_single_key));
+                }
+                Ok(value)
+            }
+            Container::Array => Err(self.invalid_type(&"string or map")),
+        }
+    }
+
+    fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        match self.container {
+            Container::Array => self.deserialize_any(visitor),
+            Container::Object => Err(self.invalid_type(&visitor)),
+        }
+    }
+
+    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_map<V>(self, visitor: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        match self.container {
+            Container::Object => self.deserialize_any(visitor),
+            Container::Array => Err(self.invalid_type(&visitor)),
+        }
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct struct identifier ignored_any
+    }
+}
+
 struct RisonSeqAccess<'a, 'de> {
     de: &'a mut Deserializer<'de>,
     first: bool,
+    /// The closing bracket, or `None` if the array ends with the input.
+    end: Option<char>,
 }
 
 impl<'de> SeqAccess<'de> for RisonSeqAccess<'_, 'de> {
@@ -689,7 +891,7 @@ impl<'de> SeqAccess<'de> for RisonSeqAccess<'_, 'de> {
     where
         T: DeserializeSeed<'de>,
     {
-        if self.de.peek() == Some(')') {
+        if self.de.peek() == self.end {
             return Ok(None);
         }
         if !self.first {
@@ -703,6 +905,8 @@ impl<'de> SeqAccess<'de> for RisonSeqAccess<'_, 'de> {
 struct RisonMapAccess<'a, 'de> {
     de: &'a mut Deserializer<'de>,
     first: bool,
+    /// The closing bracket, or `None` if the object ends with the input.
+    end: Option<char>,
 }
 
 impl<'de> MapAccess<'de> for RisonMapAccess<'_, 'de> {
@@ -712,7 +916,7 @@ impl<'de> MapAccess<'de> for RisonMapAccess<'_, 'de> {
     where
         K: DeserializeSeed<'de>,
     {
-        if self.de.peek() == Some(')') {
+        if self.de.peek() == self.end {
             return Ok(None);
         }
         if !self.first {
@@ -830,6 +1034,242 @@ mod tests {
             text: "test with space".to_string(),
         };
         assert_eq!(from_str::<Test>(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_bare_containers() {
+        use std::collections::BTreeMap;
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Page<'a> {
+            q: &'a str,
+            start: u32,
+        }
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        enum E {
+            Unit,
+            Newtype(u32),
+        }
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Wrapper(Vec<u32>);
+
+        let page = Page { q: "*", start: 10 };
+        assert_eq!(from_str_object::<Page>("q:'*',start:10").unwrap(), page);
+        assert_eq!(
+            from_str_object::<Option<Page>>("q:'*',start:10").unwrap(),
+            Some(page)
+        );
+        assert_eq!(from_str_object::<E>("Newtype:1").unwrap(), E::Newtype(1));
+        assert_eq!(from_str_object::<E>("Unit:!n").unwrap(), E::Unit);
+        assert!(
+            from_str_object::<BTreeMap<String, u32>>("")
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            from_str_array::<Wrapper>("1,2").unwrap(),
+            Wrapper(vec![1, 2])
+        );
+        assert_eq!(from_str_array::<(u32, &str)>("1,a").unwrap(), (1, "a"));
+        assert_eq!(from_str_array::<Vec<u32>>("").unwrap(), Vec::<u32>::new());
+        assert_eq!(from_str_array::<Vec<&str>>("''").unwrap(), [""]);
+    }
+
+    #[test]
+    fn test_bare_container_errors() {
+        // Offsets refer to the input as given, without the implied brackets.
+        for (input, message) in [
+            ("a", "unexpected end of input at offset 1"),
+            ("a:", "unexpected end of input at offset 2"),
+            ("a:1,", "unexpected end of input at offset 4"),
+            ("a:(b:1", "unexpected end of input at offset 6"),
+            ("a:1)", "expected `,` at offset 3"),
+            ("(a:1)", "unexpected character `(` at offset 0"),
+        ] {
+            let err = from_str_object::<Value>(input).unwrap_err();
+            assert_eq!(err.to_string(), message, "{input:?}");
+        }
+
+        let err = from_str_array::<Vec<u32>>("1,x").unwrap_err();
+        assert!(err.is_data());
+        assert!(from_str_object::<Vec<u32>>("a:1").unwrap_err().is_data());
+        assert!(from_str_array::<Value>("1,2)").is_err());
+    }
+
+    #[test]
+    fn test_bare_surplus_entries_are_data_errors() {
+        #[derive(Deserialize, Debug)]
+        enum E {
+            Unit,
+        }
+
+        let err = from_str_array::<(u32, u32)>("1,2,3").unwrap_err();
+        assert!(err.is_data());
+        assert_eq!(
+            err.to_string(),
+            "invalid length 3, expected fewer elements in array at offset 0"
+        );
+        for input in ["Unit:!n,b:1", ""] {
+            let err = from_str_object::<E>(input).unwrap_err();
+            assert!(err.is_data(), "{input:?}");
+            assert_eq!(
+                err.to_string(),
+                "invalid value: map, expected map with a single key at offset 0",
+                "{input:?}"
+            );
+        }
+
+        // A malformed tail is still a syntax error.
+        for input in ["1,2,", "1,2)", "1,2,3x"] {
+            let err = from_str_array::<(u32, u32)>(input).unwrap_err();
+            assert!(!err.is_data(), "{input:?}: {err}");
+        }
+        assert!(!from_str_object::<E>("Unit:!n,b").unwrap_err().is_data());
+    }
+
+    #[test]
+    fn test_bare_container_of_the_wrong_type() {
+        use std::collections::BTreeMap;
+
+        #[derive(Deserialize, Debug)]
+        enum E {
+            Unit,
+        }
+
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Two(u32, u32);
+
+        fn check<T: std::fmt::Debug>(result: Result<T>, message: &str) {
+            assert_eq!(result.unwrap_err().to_string(), message);
+        }
+
+        check(
+            from_str_array::<BTreeMap<String, u32>>("1,2"),
+            "invalid type: sequence, expected a map at offset 0",
+        );
+        check(
+            from_str_object::<Vec<u32>>("a:1"),
+            "invalid type: map, expected a sequence at offset 0",
+        );
+        check(
+            from_str_object::<(u32, u32)>("a:1"),
+            "invalid type: map, expected a tuple of size 2 at offset 0",
+        );
+
+        check(
+            from_str_array::<E>("Unit"),
+            "invalid type: sequence, expected string or map at offset 0",
+        );
+        assert!(from_str_object::<E>("Unit:!n").is_ok());
+
+        // If the container is malformed as well, that comes first.
+        check(from_str_array::<E>("Unit,2x"), "invalid number at offset 6");
+        check(
+            from_str_array::<BTreeMap<String, u32>>("1,2x"),
+            "invalid number at offset 3",
+        );
+        check(
+            from_str_object::<Vec<u32>>("a:1,b:2x"),
+            "invalid number at offset 7",
+        );
+        check(
+            from_str_object::<(u32, u32)>("a:1,b:2x"),
+            "invalid number at offset 7",
+        );
+        check(
+            from_str_object::<Two>("a:1,b:2x"),
+            "invalid number at offset 7",
+        );
+    }
+
+    #[test]
+    fn test_bare_containers_reject_unread_input() {
+        #[derive(Debug)]
+        struct ReadsNothing;
+
+        impl<'de> Deserialize<'de> for ReadsNothing {
+            fn deserialize<D>(_: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                Ok(ReadsNothing)
+            }
+        }
+
+        let err = from_str_object::<ReadsNothing>("a:1").unwrap_err();
+        assert_eq!(err.to_string(), "trailing characters at offset 0");
+    }
+
+    #[test]
+    fn test_bare_containers_count_as_a_nesting_level() {
+        let deepest = nested_arrays(usize::from(RECURSION_LIMIT) - 1);
+        assert!(from_str_array::<Value>(&deepest).is_ok());
+
+        let err = from_str_array::<Value>(&format!("!({deepest})")).unwrap_err();
+        assert!(err.to_string().contains("recursion limit"), "{err}");
+    }
+
+    #[test]
+    fn test_bare_surplus_entries_come_before_conversion_errors() {
+        #[derive(Debug)]
+        struct Ports;
+
+        // Does what `#[serde(try_from = "...")]` does. The oldest serde_derive
+        // that CI tests with does not have that attribute.
+        impl<'de> Deserialize<'de> for Ports {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let (from, to) = <(u16, u16)>::deserialize(deserializer)?;
+                if from <= to {
+                    Ok(Ports)
+                } else {
+                    Err(serde::de::Error::custom("reversed range"))
+                }
+            }
+        }
+
+        for (input, message) in [
+            ("80,20", "reversed range at offset 5"),
+            (
+                "80,20,30",
+                "invalid length 3, expected fewer elements in array at offset 0",
+            ),
+            ("80,20,3x", "invalid number at offset 7"),
+        ] {
+            let err = from_str_array::<Ports>(input).unwrap_err();
+            assert_eq!(err.to_string(), message, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_bare_container_entries_of_the_wrong_shape() {
+        // The first entry ends at a comma, the last one at the end of input.
+        for (input, message) in [
+            (
+                "5,!(1)",
+                "invalid type: integer `5`, expected an array of length 1 at offset 0",
+            ),
+            (
+                "!(1),5",
+                "invalid type: integer `5`, expected an array of length 1 at offset 5",
+            ),
+            (
+                "!(1),!(1,2)",
+                "invalid length 2, expected fewer elements in array at offset 5",
+            ),
+        ] {
+            let err = from_str_array::<Vec<[u32; 1]>>(input).unwrap_err();
+            assert!(err.is_data(), "{input:?}");
+            assert_eq!(err.to_string(), message, "{input:?}");
+        }
+        let err = from_str_array::<Vec<[u32; 1]>>("!(1),!true").unwrap_err();
+        assert_eq!(err.to_string(), "trailing characters at offset 7");
     }
 
     #[test]

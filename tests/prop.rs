@@ -175,6 +175,44 @@ fn rison() -> impl Strategy<Value = (String, Value)> {
 
 proptest! {
     #[test]
+    fn bare_containers_match_bracketed((_, value) in rison()) {
+        let text = serde_rison::to_string(&value).unwrap();
+
+        match &value {
+            Value::Object(_) => {
+                let bare = serde_rison::to_string_object(&value).unwrap();
+                prop_assert_eq!(format!("({bare})"), text);
+                prop_assert_eq!(serde_rison::from_str_object::<Value>(&bare).unwrap(), value);
+            }
+            Value::Array(_) => {
+                let bare = serde_rison::to_string_array(&value).unwrap();
+                prop_assert_eq!(format!("!({bare})"), text);
+                prop_assert_eq!(serde_rison::from_str_array::<Value>(&bare).unwrap(), value);
+            }
+            _ => {
+                prop_assert!(serde_rison::to_string_object(&value).is_err());
+                prop_assert!(serde_rison::to_string_array(&value).is_err());
+            }
+        }
+    }
+
+    /// Malformed input included: the bare parsers accept exactly what
+    /// `from_str` accepts once the brackets are back.
+    #[test]
+    fn bare_parsers_agree_with_from_str(bare in "[ab1:,()!'n.-]{0,8}") {
+        prop_assert_eq!(
+            serde_rison::from_str_object::<Value>(&bare).ok(),
+            serde_rison::from_str::<Value>(&format!("({bare})")).ok()
+        );
+        prop_assert_eq!(
+            serde_rison::from_str_array::<Value>(&bare).ok(),
+            serde_rison::from_str::<Value>(&format!("!({bare})")).ok()
+        );
+    }
+}
+
+proptest! {
+    #[test]
     fn parses_to_expected_value((text, expected) in rison()) {
         prop_assert_eq!(&serde_rison::from_str::<Value>(&text)?, &expected, "{:?}", text);
         prop_assert_eq!(serde_rison::from_slice::<Value>(text.as_bytes())?, expected, "{:?}", text);
