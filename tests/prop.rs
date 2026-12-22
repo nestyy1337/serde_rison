@@ -27,6 +27,12 @@ test_roundtrip!(unit_roundtrips, ());
 
 proptest! {
     #[test]
+    fn f32_roundtrips(x in any::<f32>()) {
+        let s = serde_rison::to_string(&x).unwrap();
+        prop_assert_eq!(serde_rison::from_str::<f32>(&s).unwrap().to_bits(), x.to_bits());
+    }
+
+    #[test]
     fn f64_roundtrips(x in any::<f64>()) {
         let s = serde_rison::to_string(&x).unwrap();
         prop_assert_eq!(serde_rison::from_str::<f64>(&s).unwrap().to_bits(), x.to_bits());

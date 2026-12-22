@@ -109,13 +109,12 @@ impl ser::Serializer for &mut Serializer {
             _ => {
                 let mut buf = zmij::Buffer::new();
                 let string = buf.format_finite(v);
-                let pos = string.find('+');
-                if let Some(pos) = pos {
-                    let (left, right) = string.split_at(pos);
-                    self.output += left;
-                    self.output += right;
-                } else {
-                    self.output += string;
+                match string.split_once('+') {
+                    Some((left, right)) => {
+                        self.output += left;
+                        self.output += right;
+                    }
+                    None => self.output += string,
                 }
             }
         }
@@ -818,5 +817,10 @@ mod tests {
         let val = 1e20_f64;
         let string = to_string(&val).unwrap();
         assert_eq!(string, "1e20");
+    }
+
+    #[test]
+    fn f32_ser() {
+        assert_eq!(to_string(&1e20_f32).unwrap(), "1e20");
     }
 }
