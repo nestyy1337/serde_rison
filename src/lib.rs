@@ -44,6 +44,7 @@ mod error;
 mod map_key;
 mod number;
 mod ser;
+mod uri;
 mod value;
 
 pub use de::Deserializer;
@@ -53,6 +54,7 @@ pub use error::{Category, Error};
 pub use number::Number;
 pub use ser::Serializer;
 pub use ser::to_string;
+pub use uri::{quote, to_uri_string};
 pub use value::Value;
 pub use value::{from_value, to_value};
 

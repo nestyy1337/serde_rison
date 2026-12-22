@@ -39,6 +39,35 @@ proptest! {
     }
 }
 
+fn percent_decode(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let hex = std::str::from_utf8(&tail[..2]).unwrap();
+            bytes.push(u8::from_str_radix(hex, 16).unwrap());
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+proptest! {
+    #[test]
+    fn uri_string_survives_a_query_parameter(x in any::<String>()) {
+        let uri = serde_rison::to_uri_string(&x).unwrap();
+        let is_safe = |b: u8| b.is_ascii_alphanumeric() || b"-!*()_.',:@$/%".contains(&b);
+        prop_assert!(uri.bytes().all(is_safe), "{}", uri);
+
+        let decoded = percent_decode(&uri);
+        prop_assert_eq!(serde_rison::from_str::<String>(&decoded).unwrap(), x);
+    }
+}
+
 proptest! {
     #[test]
     fn float_number_display_roundtrips(x in any::<f64>()) {
