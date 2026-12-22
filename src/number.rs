@@ -119,12 +119,18 @@ impl Number {
     }
 }
 
+/// Formats the number as RISON. Without format options, floats keep a fraction
+/// or an exponent, so they read back as floats.
 impl Display for Number {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.n {
             N::PosInt(v) => Display::fmt(&v, f),
             N::NegInt(v) => Display::fmt(&v, f),
-            N::Float(v) => Display::fmt(&v, f),
+            // f64's `Display` prints 1.0 as `1`, which reads back as an
+            // integer, and 1e300 as 301 digits. Its `Debug` does neither and
+            // still honours the width and precision in `f`. std does not
+            // promise a stable `Debug` format, so the tests pin it.
+            N::Float(v) => Debug::fmt(&v, f),
         }
     }
 }
@@ -302,5 +308,34 @@ impl TryFrom<serde_json::Number> for Number {
                 .and_then(Number::from_f64)
                 .ok_or_else(|| Error::data(ErrorCode::NumberOutOfRange))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_keeps_floats_floats() {
+        for (value, expected) in [
+            (1.0, "1.0"),
+            (-0.0, "-0.0"),
+            (2.5, "2.5"),
+            (1e15, "1000000000000000.0"),
+            (1e300, "1e300"),
+            (1e-7, "1e-7"),
+        ] {
+            let number = Number::from_f64(value).unwrap();
+            assert_eq!(number.to_string(), expected);
+        }
+
+        assert_eq!(Number::from(1_u64).to_string(), "1");
+        assert_eq!(Number::from(-1_i64).to_string(), "-1");
+    }
+
+    #[test]
+    fn display_honours_precision() {
+        let number = Number::from_f64(2.0 / 3.0).unwrap();
+        assert_eq!(format!("{number:.2}"), "0.67");
     }
 }

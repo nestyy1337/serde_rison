@@ -35,6 +35,16 @@ proptest! {
 
 proptest! {
     #[test]
+    fn float_number_display_roundtrips(x in any::<f64>()) {
+        let number = Number::from_f64(x).unwrap();
+        let back: Number = serde_rison::from_str(&number.to_string()).unwrap();
+        prop_assert!(back.is_f64());
+        prop_assert_eq!(back.as_f64().unwrap().to_bits(), x.to_bits());
+    }
+}
+
+proptest! {
+    #[test]
     fn bad_exclamation_tokens(x in "!([^tfn(])?") {
         let s: Result<serde_rison::Value, serde_rison::Error> = serde_rison::from_str(&x);
         prop_assert!(s.is_err(), "only !t, !f, !n, !( are valid");
