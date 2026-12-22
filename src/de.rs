@@ -4,6 +4,7 @@ use serde::de::{
 };
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use crate::error::{Error, ErrorCode};
 use crate::map_key::MapKeyDeserializer;
@@ -78,25 +79,28 @@ impl<'de> Deserializer<'de> {
         }
     }
 
-    /// Type error for the value at the cursor, worded like the one
-    /// [`from_value`](crate::from_value) returns.
+    /// Error for the value at `start`, which does not fit the target type.
+    /// `describe` words it like [`from_value`](crate::from_value) does.
     ///
     /// Reads the whole value first, because a malformed value should be
     /// reported as a syntax error even when its type is wrong too.
-    fn invalid_type(&mut self, expected: &dyn Expected) -> Error {
-        let start = self.index;
+    fn data_error(&mut self, start: usize, describe: impl FnOnce(&Value) -> Error) -> Error {
+        self.index = start;
 
         match Value::deserialize(&mut *self) {
             // `!true` starts with the value `!t`, but is not valid RISON.
             Ok(_) if !matches!(self.peek(), None | Some(',' | ')')) => {
                 self.error(ErrorCode::TrailingCharacters)
             }
-            Ok(value) => {
-                let err: Error = serde::de::Error::invalid_type(value.unexpected(), expected);
-                err.fix_offset(start)
-            }
+            Ok(value) => describe(&value).fix_offset(start),
             Err(err) => err,
         }
+    }
+
+    fn invalid_type(&mut self, expected: &dyn Expected) -> Error {
+        self.data_error(self.index, |value| {
+            serde::de::Error::invalid_type(value.unexpected(), expected)
+        })
     }
 
     fn consume(&mut self, expected: char) -> Result<()> {
@@ -187,12 +191,23 @@ impl<'de> Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
+        let start = self.index;
         self.descend()?;
         self.consume('(')?;
         let value = visitor.visit_map(RisonMapAccess {
             de: self,
             first: true,
         })?;
+
+        // A visitor may stop early, as serde does when it reads an enum from a map.
+        if self.peek() != Some(')') {
+            self.ascend();
+            return Err(self.data_error(start, |value| {
+                let len = value.as_object().map_or(0, BTreeMap::len);
+                serde::de::Error::invalid_length(len, &"fewer elements in map")
+            }));
+        }
+
         self.consume(')')?;
         self.ascend();
         Ok(value)
@@ -202,6 +217,7 @@ impl<'de> Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
+        let start = self.index;
         self.descend()?;
         self.consume('!')?;
         self.consume('(')?;
@@ -209,6 +225,16 @@ impl<'de> Deserializer<'de> {
             de: self,
             first: true,
         })?;
+
+        // Fixed-length targets such as tuples stop reading once they are full.
+        if self.peek() != Some(')') {
+            self.ascend();
+            return Err(self.data_error(start, |value| {
+                let len = value.as_array().map_or(0, Vec::len);
+                serde::de::Error::invalid_length(len, &"fewer elements in array")
+            }));
+        }
+
         self.consume(')')?;
         self.ascend();
         Ok(value)
@@ -605,12 +631,26 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     {
         match self.peek() {
             Some('(') => {
+                let start = self.index;
+                let not_single_key = |_: &Value| {
+                    serde::de::Error::invalid_value(Unexpected::Map, &"map with a single key")
+                };
+                if self.input[start..].starts_with("()") {
+                    return Err(self.data_error(start, not_single_key));
+                }
+
                 self.descend()?;
                 self.consume('(')?;
                 let value = visitor.visit_enum(RisonEnumAccess {
                     de: self,
                     wrapped: true,
                 })?;
+
+                if self.peek() != Some(')') {
+                    self.ascend();
+                    return Err(self.data_error(start, not_single_key));
+                }
+
                 self.consume(')')?;
                 self.ascend();
                 Ok(value)
@@ -1578,6 +1618,132 @@ mod tests {
                 assert!(got.is_err(), "{input:?} via path {path} gave {got:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_surplus_entries_are_data_errors() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        fn check<T: serde::de::DeserializeOwned + std::fmt::Debug>(input: &str, message: &str) {
+            let err = from_str::<T>(input).unwrap_err();
+            assert_eq!(err.to_string(), message, "{input:?}");
+            assert!(err.is_data(), "{input:?}");
+
+            let value: Value = from_str(input).unwrap();
+            let err = crate::from_value::<T>(value).unwrap_err();
+            let (without_offset, _) = message.split_once(" at offset").unwrap();
+            assert_eq!(err.to_string(), without_offset, "{input:?}");
+        }
+
+        let array = "expected fewer elements in array at offset";
+        check::<(i32, i32)>("!(1,2,3)", &format!("invalid length 3, {array} 0"));
+        check::<Point>("!(1,2,3,4)", &format!("invalid length 4, {array} 0"));
+        check::<Vec<[u8; 1]>>("!(!(1),!(1,2))", &format!("invalid length 2, {array} 7"));
+        check::<Shape>("(Tuple:!(1,2,3))", &format!("invalid length 3, {array} 7"));
+        check::<Shape>("(Empty:!(1))", &format!("invalid length 1, {array} 7"));
+
+        let object = "invalid value: map, expected map with a single key at offset";
+        check::<Shape>("(Newtype:1,Unit:!n)", &format!("{object} 0"));
+        check::<Shape>("()", &format!("{object} 0"));
+        check::<Vec<Shape>>("!(Unit,())", &format!("{object} 7"));
+
+        // A malformed tail is still a syntax error.
+        for input in [
+            "!(1,2,",
+            "!(1,2,3",
+            "!(1,2,)",
+            "!(1,2,3x)",
+            "!(1,2",
+            "!(1,2,3)x",
+        ] {
+            assert!(
+                !from_str::<(i32, i32)>(input).unwrap_err().is_data(),
+                "{input:?}"
+            );
+        }
+        for input in ["(Newtype:1,", "(Newtype:1,Unit)", "(Newtype:1", "(", "()x"] {
+            assert!(
+                !from_str::<Shape>(input).unwrap_err().is_data(),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_surplus_entries_at_the_nesting_limit() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Nested {
+            next: Option<Box<Nested>>,
+            array: Option<[u8; 1]>,
+            object: Option<FirstEntry>,
+            variant: Option<Shape>,
+        }
+
+        // Reading the value again must not count its own level twice.
+        for innermost in [
+            "(array:!(1,2))",
+            "(object:(a:1,b:2))",
+            "(variant:(Newtype:1,Unit:!n))",
+        ] {
+            let depth = usize::from(RECURSION_LIMIT) - 2;
+            let input = format!("{}{innermost}{}", "(next:".repeat(depth), ")".repeat(depth));
+            let err = from_str::<Nested>(&input).unwrap_err();
+            assert!(err.is_data(), "{innermost}: {err}");
+        }
+    }
+
+    /// Reads one map entry and leaves the rest, as visitors for "a string or an
+    /// enum" do.
+    #[derive(Debug)]
+    struct FirstEntry;
+
+    impl<'de> Deserialize<'de> for FirstEntry {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct FirstEntryVisitor;
+
+            impl<'de> Visitor<'de> for FirstEntryVisitor {
+                type Value = FirstEntry;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a map")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    map.next_entry::<String, u32>()?;
+                    Ok(FirstEntry)
+                }
+            }
+
+            deserializer.deserialize_map(FirstEntryVisitor)
+        }
+    }
+
+    #[test]
+    fn test_surplus_map_entries_are_data_errors() {
+        let input = "(a:1,b:!n)";
+        let message = "invalid length 2, expected fewer elements in map";
+
+        let [direct, owned, borrowed] = all_paths::<FirstEntry>(input);
+        assert_eq!(direct.unwrap_err(), format!("{message} at offset 0"));
+        assert_eq!(owned.unwrap_err(), message);
+        assert_eq!(borrowed.unwrap_err(), message);
+        assert!(from_str::<FirstEntry>(input).unwrap_err().is_data());
+
+        assert!(from_str::<FirstEntry>("(a:1)").is_ok());
+        assert!(from_str::<FirstEntry>("(a:1,").unwrap_err().is_eof());
+        assert!(from_str::<FirstEntry>("(a:1,b)").unwrap_err().is_syntax());
     }
 
     #[test]
