@@ -1,5 +1,6 @@
 use std::num::FpCategory;
 
+use crate::de::Deserializer;
 use crate::error::{Error, ErrorCode};
 use serde::ser::Impossible;
 use serde::{Serialize, ser};
@@ -476,6 +477,22 @@ impl ser::SerializeStructVariant for &mut Serializer {
 /// integers, bools and unit variants.
 struct MapKeySerializer<'a> {
     ser: &'a mut Serializer,
+}
+
+/// The text of an object key, without RISON quoting.
+///
+/// Writes the key as RISON and reads it back, so [`to_value`](crate::to_value)
+/// accepts and formats the same keys as [`to_string`].
+pub(crate) fn key_to_string<T>(key: &T) -> Result<String>
+where
+    T: ?Sized + Serialize,
+{
+    let mut ser = Serializer::new();
+    key.serialize(MapKeySerializer { ser: &mut ser })?;
+
+    let rison = ser.into_inner();
+    let key = Deserializer::new(&rison).parse_key()?;
+    Ok(key.into_owned())
 }
 
 fn key_must_be_a_string() -> Error {

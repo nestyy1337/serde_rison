@@ -280,12 +280,17 @@ where
 
 /// Converts any serializable value into a [`Value`]. The result is what
 /// [`from_str`](crate::from_str) would return for the output of
-/// [`to_string`](crate::to_string).
+/// [`to_string`](crate::to_string), with two exceptions:
+///
+/// - An integer that fits neither `u64` nor `i64` is an error. In text it would
+///   become a rounded `f64`. Map keys can be any integer, because they become
+///   strings.
+/// - There is no limit on nesting. A deep enough value can overflow the stack.
 pub fn to_value<T>(value: &T) -> crate::Result<Value>
 where
     T: ?Sized + serde::Serialize,
 {
-    crate::from_str(&crate::to_string(value)?)
+    value.serialize(se::ValueSerializer)
 }
 
 #[cfg(test)]
@@ -332,6 +337,99 @@ mod tests {
             "(ids:('1':!t),missing:!n,name:'a b',ratio:1.0)"
         );
         assert_eq!(crate::from_str::<Value>(&value.to_string()).unwrap(), value);
+    }
+
+    #[test]
+    fn to_value_matches_text_for_every_shape() {
+        #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+        enum Key {
+            Alpha,
+        }
+
+        #[derive(Serialize)]
+        struct Unit;
+
+        #[derive(Serialize)]
+        struct Newtype(u32);
+
+        #[derive(Serialize)]
+        struct Pair(u32, char);
+
+        #[derive(Serialize)]
+        enum E {
+            Unit,
+            Newtype(Newtype),
+            Tuple(u32, Unit),
+            Empty(),
+            Struct { a: Option<bool> },
+        }
+
+        struct Bytes;
+
+        impl Serialize for Bytes {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bytes(b"ab")
+            }
+        }
+
+        struct RepeatedKey;
+
+        impl Serialize for RepeatedKey {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map([("a", 1), ("a", 2)])
+            }
+        }
+
+        fn check<T: ?Sized + Serialize>(input: &T) {
+            let text = crate::to_string(input).unwrap();
+            let expected: Value = crate::from_str(&text).unwrap();
+            let value = to_value(input).unwrap();
+            assert_eq!(value, expected, "{text}");
+
+            // `==` treats 0.0 and -0.0 as equal.
+            assert_eq!(value.to_string(), expected.to_string());
+        }
+
+        check(&(Unit, Newtype(1), Pair(2, '!'), (), Some("12")));
+        check(&[
+            E::Unit,
+            E::Newtype(Newtype(1)),
+            E::Tuple(1, Unit),
+            E::Empty(),
+            E::Struct { a: Some(true) },
+        ]);
+        check(&(0.1_f32, f32::NAN, 1.0_f64, -0.0_f64, f64::INFINITY));
+        check(&(i128::from(i64::MIN), i128::from(u64::MAX), 0_u128));
+        check(&BTreeMap::from([(-1_i128, 1), (i128::MAX, 2)]));
+        check(&BTreeMap::from([(true, 1), (false, 2)]));
+        check(&BTreeMap::from([('\'', 1), ('1', 2)]));
+        check(&BTreeMap::from([("", 1), ("a b", 2), ("it's", 3)]));
+        check(&BTreeMap::from([(Key::Alpha, 1)]));
+        check(&(Bytes, RepeatedKey));
+
+        assert!(to_value(&BTreeMap::from([((1, 2), 3)])).is_err());
+        assert!(to_value(&BTreeMap::from([(None::<u32>, 1)])).is_err());
+    }
+
+    #[test]
+    fn to_value_rejects_integers_it_would_round() {
+        for err in [
+            to_value(&u128::MAX).unwrap_err(),
+            to_value(&(u128::from(u64::MAX) + 1)).unwrap_err(),
+            to_value(&(i128::from(i64::MIN) - 1)).unwrap_err(),
+        ] {
+            assert_eq!(err.to_string(), "number out of range");
+            assert!(err.is_data());
+        }
+    }
+
+    #[test]
+    fn to_value_has_no_nesting_limit() {
+        let mut value = Value::Null;
+        for _ in 0..200 {
+            value = Value::Array(vec![value]);
+        }
+        assert_eq!(to_value(&value).unwrap(), value);
     }
 
     #[test]
