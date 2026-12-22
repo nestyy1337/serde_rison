@@ -700,6 +700,11 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
                 self.ascend();
                 Ok(value)
             }
+            // `deserialize_identifier` would reject these too. Doing it here
+            // gives the same message as `from_value`.
+            Some(c) if c.is_ascii_digit() || matches!(c, '-' | '!') => {
+                Err(self.invalid_type(&"string or map"))
+            }
             _ => visitor.visit_enum(RisonEnumAccess {
                 de: self,
                 wrapped: false,
@@ -711,7 +716,12 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        self.deserialize_str(visitor)
+        match self.peek() {
+            // A derived variant identifier also accepts an integer as the
+            // variant's index, so `1` would silently pick the second variant.
+            Some(c) if c.is_ascii_digit() || c == '-' => Err(self.invalid_type(&visitor)),
+            _ => self.deserialize_str(visitor),
+        }
     }
 
     fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value>
@@ -2219,6 +2229,97 @@ mod tests {
             "!n",
         ] {
             for (path, got) in all_paths::<Shape>(input).into_iter().enumerate() {
+                assert!(got.is_err(), "{input:?} via path {path} gave {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_enum_rejects_variant_index() {
+        #[derive(Deserialize, Debug)]
+        enum Level {
+            Low,
+            High,
+        }
+
+        for (input, message) in [
+            ("1", "invalid type: integer `1`, expected string or map"),
+            ("-1", "invalid type: integer `-1`, expected string or map"),
+            (
+                "1.5",
+                "invalid type: floating point `1.5`, expected string or map",
+            ),
+            ("!t", "invalid type: boolean `true`, expected string or map"),
+            ("!(Low)", "invalid type: sequence, expected string or map"),
+        ] {
+            let err = from_str::<Level>(input).unwrap_err();
+            assert!(err.is_data());
+            assert_eq!(err.to_string(), format!("{message} at offset 0"));
+
+            let value: Value = from_str(input).unwrap();
+            let err = crate::from_value::<Level>(value).unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+        assert!(from_str::<Level>("(1:!n)").is_err());
+        assert!(from_str::<Vec<Level>>("!(Low,High)").is_ok());
+    }
+
+    #[test]
+    fn test_field_identifier_rejects_integers() {
+        // 0.2.0 read `42` as `Id(42)`, but only from text.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(field_identifier)]
+        enum Column {
+            Name,
+            Id(u64),
+        }
+
+        for got in all_paths::<Column>("Name") {
+            assert_eq!(got.unwrap(), Column::Name);
+        }
+        for (path, got) in all_paths::<Column>("42").into_iter().enumerate() {
+            assert!(got.is_err(), "via path {path} gave {got:?}");
+        }
+    }
+
+    #[test]
+    fn test_tagged_enum_rejects_variant_index() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind")]
+        enum Internal {
+            Low,
+            High,
+        }
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", content = "data")]
+        enum Adjacent {
+            Low,
+            High(u32),
+        }
+
+        for got in all_paths::<Internal>("(kind:High)") {
+            assert_eq!(got.unwrap(), Internal::High);
+        }
+        for got in all_paths::<Adjacent>("!(High,7)") {
+            assert_eq!(got.unwrap(), Adjacent::High(7));
+        }
+
+        for index in ["1", "-1"] {
+            let input = format!("(kind:{index})");
+            for (path, got) in all_paths::<Internal>(&input).into_iter().enumerate() {
+                assert!(got.is_err(), "{input:?} via path {path} gave {got:?}");
+            }
+
+            let err = from_str::<Internal>(&input).unwrap_err();
+            assert!(err.is_data(), "{input:?}");
+            assert_eq!(
+                err.to_string(),
+                format!("invalid type: integer `{index}`, expected variant identifier at offset 6")
+            );
+        }
+        for input in ["(kind:1,data:7)", "!(1,7)"] {
+            for (path, got) in all_paths::<Adjacent>(input).into_iter().enumerate() {
                 assert!(got.is_err(), "{input:?} via path {path} gave {got:?}");
             }
         }
