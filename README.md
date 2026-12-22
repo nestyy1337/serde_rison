@@ -6,7 +6,7 @@ Heavily inspired by David Tolnay's [serde_json](https://github.com/serde-rs/json
 
 ## What's different from serde_json
 
-- No `Writer` / `Formatter` abstraction: just a plain `to_string` / `from_str` interface
+- No `Writer` / `Formatter` abstraction: just a plain `to_string` / `from_str` / `from_slice` interface
 - No `io::Write` support: serialization builds a `String` in memory
 - No pretty-printing
 

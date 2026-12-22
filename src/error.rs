@@ -29,6 +29,7 @@ pub(crate) enum ErrorCode {
     ExpectedChar(char),
     UnexpectedChar(char),
     InvalidEscape(char),
+    InvalidUtf8,
     InvalidNumber,
     NumberOutOfRange,
     TrailingCharacters,
@@ -76,6 +77,7 @@ impl Error {
             ErrorCode::ExpectedChar(_)
             | ErrorCode::UnexpectedChar(_)
             | ErrorCode::InvalidEscape(_)
+            | ErrorCode::InvalidUtf8
             | ErrorCode::InvalidNumber
             | ErrorCode::TrailingCharacters
             | ErrorCode::RecursionLimitExceeded => Category::Syntax,
@@ -106,6 +108,7 @@ impl Display for ErrorCode {
             ErrorCode::ExpectedChar(c) => write!(f, "expected `{c}`"),
             ErrorCode::UnexpectedChar(c) => write!(f, "unexpected character `{c}`"),
             ErrorCode::InvalidEscape(c) => write!(f, "invalid escape `!{c}`"),
+            ErrorCode::InvalidUtf8 => f.write_str("invalid UTF-8"),
             ErrorCode::InvalidNumber => f.write_str("invalid number"),
             ErrorCode::NumberOutOfRange => f.write_str("number out of range"),
             ErrorCode::TrailingCharacters => f.write_str("trailing characters"),
