@@ -35,6 +35,8 @@ pub(crate) enum ErrorCode {
     TrailingCharacters,
     RecursionLimitExceeded,
     KeyMustBeAString,
+    ExpectedObject,
+    ExpectedArray,
 }
 
 impl Error {
@@ -70,9 +72,11 @@ impl Error {
     #[must_use]
     pub fn classify(&self) -> Category {
         match self.inner.code {
-            ErrorCode::Message(_) | ErrorCode::KeyMustBeAString | ErrorCode::NumberOutOfRange => {
-                Category::Data
-            }
+            ErrorCode::Message(_)
+            | ErrorCode::KeyMustBeAString
+            | ErrorCode::ExpectedObject
+            | ErrorCode::ExpectedArray
+            | ErrorCode::NumberOutOfRange => Category::Data,
             ErrorCode::EofWhileParsing => Category::Eof,
             ErrorCode::ExpectedChar(_)
             | ErrorCode::UnexpectedChar(_)
@@ -116,6 +120,8 @@ impl Display for ErrorCode {
             ErrorCode::KeyMustBeAString => {
                 f.write_str("map key must be a string, integer, char or bool")
             }
+            ErrorCode::ExpectedObject => f.write_str("value must serialize to an object"),
+            ErrorCode::ExpectedArray => f.write_str("value must serialize to an array"),
         }
     }
 }

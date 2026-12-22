@@ -40,6 +40,43 @@ where
     Ok(serializer.into_inner())
 }
 
+/// Serializes a value as O-RISON, an object without its outer parentheses.
+///
+/// Fails if the value does not serialize to an object.
+///
+/// ```
+/// let query = std::collections::BTreeMap::from([("count", 5), ("start", 10)]);
+/// assert_eq!(serde_rison::to_string_object(&query).unwrap(), "count:5,start:10");
+/// ```
+pub fn to_string_object<T>(value: &T) -> Result<String>
+where
+    T: ?Sized + Serialize,
+{
+    strip_brackets(&to_string(value)?, "(").ok_or_else(|| Error::data(ErrorCode::ExpectedObject))
+}
+
+/// Serializes a value as A-RISON, an array without its outer `!(` and `)`.
+///
+/// Fails if the value does not serialize to an array.
+///
+/// ```
+/// let items = ["item1", "item2"];
+/// assert_eq!(serde_rison::to_string_array(&items).unwrap(), "item1,item2");
+/// ```
+pub fn to_string_array<T>(value: &T) -> Result<String>
+where
+    T: ?Sized + Serialize,
+{
+    strip_brackets(&to_string(value)?, "!(").ok_or_else(|| Error::data(ErrorCode::ExpectedArray))
+}
+
+/// The opening bracket is enough to tell the type apart, since a string that
+/// starts with `(` or `!` is always quoted.
+fn strip_brackets(rison: &str, open: &str) -> Option<String> {
+    let inner = rison.strip_prefix(open)?.strip_suffix(')')?;
+    Some(inner.to_owned())
+}
+
 impl ser::Serializer for &mut Serializer {
     type Ok = ();
     type Error = Error;
@@ -645,6 +682,40 @@ mod tests {
         let s = E::Struct { a: 1 };
         let expected = r"(Struct:(a:1))";
         assert_eq!(to_string(&s).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_bare_containers() {
+        #[derive(Serialize)]
+        struct Page {
+            q: &'static str,
+            ids: Vec<u32>,
+        }
+
+        let page = Page {
+            q: "a)",
+            ids: vec![1],
+        };
+        assert_eq!(to_string_object(&page).unwrap(), "q:'a)',ids:!(1)");
+        assert_eq!(to_string_array(&(1, &page)).unwrap(), "1,(q:'a)',ids:!(1))");
+        assert_eq!(to_string_array::<[u8]>(&[]).unwrap(), "");
+
+        for err in [
+            to_string_object(&[1]).unwrap_err(),
+            to_string_object("(a:1)").unwrap_err(),
+            to_string_object(&None::<Page>).unwrap_err(),
+        ] {
+            assert!(err.is_data());
+            assert_eq!(err.to_string(), "value must serialize to an object");
+        }
+        for err in [
+            to_string_array(&page).unwrap_err(),
+            to_string_array("!(1)").unwrap_err(),
+            to_string_array(&1).unwrap_err(),
+        ] {
+            assert!(err.is_data());
+            assert_eq!(err.to_string(), "value must serialize to an array");
+        }
     }
 
     #[test]
