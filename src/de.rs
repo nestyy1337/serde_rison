@@ -572,7 +572,12 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        self.deserialize_map(visitor)
+        // An array fills the fields in order, as in `from_value` and serde_json.
+        if self.input[self.index..].starts_with("!(") {
+            self.parse_array(visitor)
+        } else {
+            self.deserialize_map(visitor)
+        }
     }
 
     fn deserialize_enum<V>(
@@ -1526,6 +1531,24 @@ mod tests {
                 .and_then(|v| crate::from_value::<T>(v).map_err(|e| e.to_string())),
             value.and_then(|v| T::deserialize(&v).map_err(|e| e.to_string())),
         ]
+    }
+
+    #[test]
+    fn test_struct_from_array_paths_agree() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        for (path, got) in all_paths::<Point>("!(1,-2)").into_iter().enumerate() {
+            assert_eq!(got.unwrap(), Point { x: 1, y: -2 }, "via path {path}");
+        }
+        for input in ["!(1)", "!(1,2,3)", "!()"] {
+            for (path, got) in all_paths::<Point>(input).into_iter().enumerate() {
+                assert!(got.is_err(), "{input:?} via path {path} gave {got:?}");
+            }
+        }
     }
 
     #[test]
