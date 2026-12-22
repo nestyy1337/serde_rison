@@ -147,6 +147,7 @@ fn rison() -> impl Strategy<Value = (String, Value)> {
 proptest! {
     #[test]
     fn parses_to_expected_value((text, expected) in rison()) {
-        prop_assert_eq!(serde_rison::from_str::<Value>(&text)?, expected, "{:?}", text);
+        prop_assert_eq!(&serde_rison::from_str::<Value>(&text)?, &expected, "{:?}", text);
+        prop_assert_eq!(serde_rison::from_slice::<Value>(text.as_bytes())?, expected, "{:?}", text);
     }
 }

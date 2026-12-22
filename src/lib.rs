@@ -47,6 +47,7 @@ mod ser;
 mod value;
 
 pub use de::Deserializer;
+pub use de::from_slice;
 pub use de::from_str;
 pub use error::{Category, Error};
 pub use number::Number;

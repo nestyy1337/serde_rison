@@ -9,6 +9,20 @@ use crate::Result;
 use crate::error::{Error, ErrorCode};
 use crate::map_key::MapKeyDeserializer;
 
+/// Deserializes RISON from bytes, such as a percent-decoded query parameter.
+///
+/// Fails with a syntax error at the first byte that is not valid UTF-8.
+///
+/// ```
+/// let ids: Vec<u32> = serde_rison::from_slice(b"!(1,2)").unwrap();
+/// assert_eq!(ids, [1, 2]);
+/// ```
+pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
+    let input = std::str::from_utf8(input)
+        .map_err(|e| Error::syntax(ErrorCode::InvalidUtf8, e.valid_up_to()))?;
+    from_str(input)
+}
+
 pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T> {
     let mut deserializer = Deserializer::new(input);
     let t = T::deserialize(&mut deserializer).map_err(|e| e.fix_offset(deserializer.index))?;
@@ -935,6 +949,21 @@ mod tests {
     #[test]
     fn test_empty_input() {
         assert!(from_str::<u32>("").is_err());
+    }
+
+    #[test]
+    fn test_from_slice() {
+        let borrowed: Vec<&str> = from_slice("!(a,'zażółć')".as_bytes()).unwrap();
+        assert_eq!(borrowed, ["a", "zażółć"]);
+
+        // `ż` takes two bytes, so counting characters would give offset 2.
+        let err = from_slice::<Value>(b"'\xc5\xbc\xff'").unwrap_err();
+        assert_eq!(err.to_string(), "invalid UTF-8 at offset 3");
+        assert!(err.is_syntax());
+
+        let err = from_slice::<Value>(b"!t)").unwrap_err();
+        let expected = from_str::<Value>("!t)").unwrap_err();
+        assert_eq!(err.to_string(), expected.to_string());
     }
 
     #[test]
