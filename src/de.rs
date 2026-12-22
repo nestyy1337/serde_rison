@@ -1,13 +1,13 @@
 use serde::Deserialize;
 use serde::de::{
-    DeserializeSeed, EnumAccess, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
+    DeserializeSeed, EnumAccess, Expected, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
 };
 
 use std::borrow::Cow;
 
-use crate::Result;
 use crate::error::{Error, ErrorCode};
 use crate::map_key::MapKeyDeserializer;
+use crate::{Result, Value};
 
 /// Deserializes RISON from bytes, such as a percent-decoded query parameter.
 ///
@@ -75,6 +75,27 @@ impl<'de> Deserializer<'de> {
         match self.peek() {
             Some(c) => self.error(ErrorCode::UnexpectedChar(c)),
             None => self.error(ErrorCode::EofWhileParsing),
+        }
+    }
+
+    /// Type error for the value at the cursor, worded like the one
+    /// [`from_value`](crate::from_value) returns.
+    ///
+    /// Reads the whole value first, because a malformed value should be
+    /// reported as a syntax error even when its type is wrong too.
+    fn invalid_type(&mut self, expected: &dyn Expected) -> Error {
+        let start = self.index;
+
+        match Value::deserialize(&mut *self) {
+            // `!true` starts with the value `!t`, but is not valid RISON.
+            Ok(_) if !matches!(self.peek(), None | Some(',' | ')')) => {
+                self.error(ErrorCode::TrailingCharacters)
+            }
+            Ok(value) => {
+                let err: Error = serde::de::Error::invalid_type(value.unexpected(), expected);
+                err.fix_offset(start)
+            }
+            Err(err) => err,
         }
     }
 
@@ -519,7 +540,11 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        self.parse_array(visitor)
+        if self.input[self.index..].starts_with("!(") {
+            self.parse_array(visitor)
+        } else {
+            Err(self.invalid_type(&visitor))
+        }
     }
 
     fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value>
@@ -545,7 +570,11 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        self.parse_object(visitor)
+        if self.peek() == Some('(') {
+            self.parse_object(visitor)
+        } else {
+            Err(self.invalid_type(&visitor))
+        }
     }
 
     fn deserialize_struct<V>(
@@ -557,7 +586,7 @@ impl<'de> serde::de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
-        self.parse_object(visitor)
+        self.deserialize_map(visitor)
     }
 
     fn deserialize_enum<V>(
@@ -1357,6 +1386,67 @@ mod tests {
             err.to_string(),
             "invalid type: boolean `true`, expected f64 at offset 9"
         );
+    }
+
+    #[test]
+    fn test_container_mismatch_is_a_data_error() {
+        use std::collections::BTreeMap;
+
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct S {
+            a: u32,
+        }
+
+        fn message<T: Deserialize<'static> + std::fmt::Debug>(input: &'static str) -> String {
+            let err = from_str::<T>(input).unwrap_err();
+            assert!(err.is_data(), "{input:?}: {err}");
+            err.to_string()
+        }
+
+        assert_eq!(
+            message::<Vec<u32>>("5"),
+            "invalid type: integer `5`, expected a sequence at offset 0"
+        );
+        assert_eq!(
+            message::<Vec<u32>>("!n"),
+            "invalid type: unit value, expected a sequence at offset 0"
+        );
+        assert_eq!(
+            message::<(u32, u32)>("(a:1)"),
+            "invalid type: map, expected a tuple of size 2 at offset 0"
+        );
+        assert_eq!(
+            message::<BTreeMap<String, u32>>("!(1)"),
+            "invalid type: sequence, expected a map at offset 0"
+        );
+        assert_eq!(
+            message::<S>("x"),
+            "invalid type: string \"x\", expected struct S at offset 0"
+        );
+        assert_eq!(
+            message::<BTreeMap<String, Vec<u32>>>("(a:!t,b:!(1))"),
+            "invalid type: boolean `true`, expected a sequence at offset 3"
+        );
+    }
+
+    #[test]
+    fn test_container_mismatch_keeps_syntax_errors() {
+        // The value is both malformed and of the wrong type. The syntax error
+        // is the one the caller has to fix first.
+        for (input, message) in [
+            ("", "unexpected end of input at offset 0"),
+            ("!x", "unexpected character `x` at offset 1"),
+            ("'a", "unexpected end of input at offset 2"),
+            ("(a:1", "unexpected end of input at offset 4"),
+            ("1x", "invalid number at offset 1"),
+            ("!true", "trailing characters at offset 2"),
+            ("'a'b", "trailing characters at offset 3"),
+        ] {
+            let err = from_str::<Vec<u32>>(input).unwrap_err();
+            assert_eq!(err.to_string(), message, "{input:?}");
+            assert!(!err.is_data(), "{input:?}");
+        }
     }
 
     fn nested_arrays(depth: usize) -> String {
