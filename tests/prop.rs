@@ -180,3 +180,20 @@ proptest! {
         prop_assert_eq!(serde_rison::from_slice::<Value>(text.as_bytes())?, expected, "{:?}", text);
     }
 }
+
+proptest! {
+    #[test]
+    fn to_value_matches_text(
+        f32s in any::<Vec<f32>>(),
+        map in any::<std::collections::BTreeMap<String, Option<f64>>>(),
+        keys in any::<std::collections::BTreeMap<i64, char>>(),
+        (_, value) in rison(),
+    ) {
+        let input = (f32s, map, keys, value);
+        let text = serde_rison::to_string(&input).unwrap();
+        prop_assert_eq!(
+            serde_rison::to_value(&input).unwrap(),
+            serde_rison::from_str::<Value>(&text).unwrap()
+        );
+    }
+}

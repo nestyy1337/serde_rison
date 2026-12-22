@@ -310,7 +310,7 @@ impl<'de> Deserializer<'de> {
 
     /// Object keys are strings. Unquoted keys may look like numbers, as in
     /// `(1:a)`, and are still read as text.
-    fn parse_key(&mut self) -> Result<Cow<'de, str>> {
+    pub(crate) fn parse_key(&mut self) -> Result<Cow<'de, str>> {
         match self.peek() {
             Some('\'') => self.parse_quoted(),
             Some(c) if c.is_ascii_digit() || c == '-' => match self.scan_number()? {
