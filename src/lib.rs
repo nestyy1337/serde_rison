@@ -31,6 +31,13 @@
 //! let back: Person = serde_rison::from_str(&rison).unwrap();
 //! assert_eq!(person, back);
 //! ```
+//!
+//! ## Features
+//!
+//! - `json` (off by default): conversions between [`Value`] and
+//!   `serde_json::Value`, and between [`Number`] and `serde_json::Number`.
+//!   Converting from serde_json uses `TryFrom`, because its numbers can be
+//!   outside the `f64` range when its `arbitrary_precision` feature is on.
 
 mod de;
 mod error;
